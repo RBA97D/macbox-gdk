@@ -15,9 +15,10 @@
 //! The entry is our own encoding of [`HostShader`]; this file's text is part
 //! of the key, so changing the encoding invalidates every entry.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use gdk_pipeline::{Cache, Converter};
 use gdk_shader::emit::{HostShader, StaticSampler, UserData};
@@ -27,31 +28,109 @@ static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
-fn prune_old_shader_caches(parent: PathBuf, keep: String) {
+/// Translator folders kept beside the running one. The cache root is shared
+/// by every build on the machine, and the key changes with the translation
+/// switches, so a few builds or option sets that alternate must each find
+/// their own folder still there on their next start.
+const KEEP_OTHER_BUILDS: usize = 3;
+
+/// A file in each translator folder, touched on every start: the folder's
+/// age is when it was last used, not when it last translated a shader.
+const LAST_USED: &str = "last-used";
+
+/// Whether `name` is a translator folder's name: the first 16 lowercase hex
+/// digits of the key.
+fn is_translator_folder(name: &str) -> bool {
+    name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// `MACBOX_SHADER_CACHE_PRUNE`: pruning is on unless it is `0`.
+fn prune_on(var: Option<&std::ffi::OsStr>) -> bool {
+    var.is_none_or(|v| v != "0")
+}
+
+/// Marks the translator folder `dir` as used now.
+fn touch_last_used(dir: &Path) {
+    let marker = dir.join(LAST_USED);
+    let touched = std::fs::File::create(&marker).and_then(|f| f.set_modified(SystemTime::now()));
+    if let Err(e) = touched {
+        tracing::debug!(
+            error = %e,
+            path = %marker.display(),
+            "shader cache: cannot mark the folder as used"
+        );
+    }
+}
+
+/// When the translator folder `dir` was last used: its [`LAST_USED`] file,
+/// else (a folder from before the file existed) the folder itself.
+fn last_used(dir: &Path) -> SystemTime {
+    std::fs::metadata(dir.join(LAST_USED))
+        .or_else(|_| std::fs::metadata(dir))
+        .and_then(|m| m.modified())
+        .unwrap_or(SystemTime::UNIX_EPOCH)
+}
+
+/// Of the other translator folders, each with when it was last used, the
+/// names to delete: all but the `keep` used most recently.
+fn stale_folders(mut others: Vec<(String, SystemTime)>, keep: usize) -> Vec<String> {
+    others.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    others.into_iter().skip(keep).map(|(name, _)| name).collect()
+}
+
+/// Deletes the translator folders under `parent` other than `current` and
+/// the `keep` others used most recently, and returns the deleted paths.
+fn prune_shader_caches(parent: &Path, current: &str, keep: usize) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(parent) else { return Vec::new() };
+    let mut others = Vec::new();
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let path = entry.path();
+        if name == current || !is_translator_folder(&name) || !path.is_dir() {
+            continue;
+        }
+        others.push((name, last_used(&path)));
+    }
+    let mut removed = Vec::new();
+    for name in stale_folders(others, keep) {
+        let path = parent.join(name);
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => {
+                tracing::info!(
+                    dir = %path.display(),
+                    "shader cache: deleted the folder of a translator build not used recently"
+                );
+                removed.push(path);
+            }
+            Err(e) => tracing::warn!(
+                error = %e,
+                dir = %path.display(),
+                "shader cache: cannot delete an old folder"
+            ),
+        }
+    }
+    removed
+}
+
+fn prune_old_shader_caches(parent: PathBuf, current: String) {
+    if !prune_on(std::env::var_os("MACBOX_SHADER_CACHE_PRUNE").as_deref()) {
+        tracing::info!(
+            "MACBOX_SHADER_CACHE_PRUNE=0: the folders of other translator builds are kept"
+        );
+        return;
+    }
     let _ = std::thread::Builder::new()
         .name("macbox-cache-prune".into())
         .spawn(move || {
-            let Ok(entries) = std::fs::read_dir(&parent) else { return };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_dir() {
-                    continue;
-                }
-                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                    continue;
-                };
-                if name != keep
-                    && name.len() == 16
-                    && name.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-                {
-                    let _ = std::fs::remove_dir_all(&path);
-                }
-            }
+            prune_shader_caches(&parent, &current, KEEP_OTHER_BUILDS);
         });
 }
 
 /// Keeps translated shaders in a folder of `dir` from now on: the folder
-/// of this translator, `None` if it cannot be opened.
+/// of this translator, `None` if it cannot be opened. Of the other
+/// translators' folders, the [`KEEP_OTHER_BUILDS`] used most recently stay.
 pub fn use_shader_cache(dir: PathBuf) -> Option<PathBuf> {
     let keep = blake3::Hash::from(*build()).to_hex()[..16].to_owned();
     let sub = dir.join(&keep);
@@ -59,6 +138,7 @@ pub fn use_shader_cache(dir: PathBuf) -> Option<PathBuf> {
         Ok(cache) => {
             tracing::info!(dir = %sub.display(), "shader cache");
             let _ = CACHE.set(cache);
+            touch_last_used(&sub);
             prune_old_shader_caches(dir, keep);
             Some(sub)
         }
@@ -1830,5 +1910,103 @@ mod tests {
         assert_eq!(runs.load(Ordering::Relaxed), 1);
         assert_ne!(key_a, linked_key(&[7; 32], &[1; 32], Some(&[2; 32]), 1));
         assert_ne!(key_a, linked_key(&[7; 32], &[1; 32], None, 0));
+    }
+
+    /// A made-up translator folder name: digit `n` sixteen times.
+    fn folder_name(n: u8) -> String {
+        format!("{n:x}").repeat(16)
+    }
+
+    /// The folders of other translator builds: the ones used most recently
+    /// stay, newest first, and only the rest are deleted (#174).
+    #[test]
+    fn only_the_least_recently_used_folders_are_stale() {
+        use std::time::Duration;
+        let at = |s| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+        let others: Vec<_> =
+            [(0xa, 10), (0xb, 50), (0xc, 30), (0xd, 40), (0xe, 20)]
+                .into_iter()
+                .map(|(n, s)| (folder_name(n), at(s)))
+                .collect();
+        assert_eq!(stale_folders(others.clone(), 3), [folder_name(0xe), folder_name(0xa)]);
+        assert!(stale_folders(others.clone(), 5).is_empty(), "no more folders than kept");
+        assert_eq!(stale_folders(others, 0).len(), 5, "keeping none deletes them all");
+        // Equal times are broken by name, so the choice does not depend on
+        // the order the folder listing comes in.
+        let tied = vec![(folder_name(0xb), at(1)), (folder_name(0xa), at(1))];
+        assert_eq!(stale_folders(tied, 1), [folder_name(0xb)]);
+    }
+
+    /// Starting one build keeps the running folder, the other builds used
+    /// most recently, and anything that is not a translator folder (#174).
+    #[test]
+    fn pruning_keeps_the_recent_builds_and_foreign_entries() {
+        use std::time::Duration;
+        let root = tempfile::tempdir().unwrap();
+        let folder = |n: u8, secs: u64| {
+            let dir = root.path().join(folder_name(n));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("entry"), b"x").unwrap();
+            let marker = std::fs::File::create(dir.join(LAST_USED)).unwrap();
+            marker.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+        };
+        // The running build's folder is the oldest of all: it stays anyway.
+        folder(0, 1);
+        for (n, secs) in [(1, 100), (2, 500), (3, 300), (4, 400), (5, 200)] {
+            folder(n, secs);
+        }
+        // Not translator folders: uppercase, the wrong length, a plain file.
+        let upper = "0123456789abcdef".to_ascii_uppercase();
+        std::fs::create_dir(root.path().join(&upper)).unwrap();
+        std::fs::create_dir(root.path().join("abc")).unwrap();
+        std::fs::write(root.path().join(folder_name(6)), b"file").unwrap();
+
+        let current = folder_name(0);
+        let mut removed = prune_shader_caches(root.path(), &current, 3);
+        removed.sort();
+        assert_eq!(removed, [root.path().join(folder_name(1)), root.path().join(folder_name(5))]);
+        let kept = [0, 2, 3, 4, 6].map(folder_name);
+        for name in kept.iter().map(String::as_str).chain([upper.as_str(), "abc"]) {
+            assert!(root.path().join(name).exists(), "{name} was deleted");
+        }
+        let entry = root.path().join(folder_name(2)).join("entry");
+        assert!(entry.exists(), "kept folders keep their entries");
+
+        // A second start of the same build deletes nothing more.
+        assert!(prune_shader_caches(root.path(), &current, 3).is_empty());
+    }
+
+    /// Starting a build marks its folder as just used, so it moves ahead of
+    /// folders that were used more recently before (#174).
+    #[test]
+    fn a_start_marks_its_folder_as_used() {
+        use std::time::Duration;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("0123456789abcdef");
+        std::fs::create_dir(&dir).unwrap();
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        std::fs::File::create(dir.join(LAST_USED)).unwrap().set_modified(old).unwrap();
+        assert_eq!(last_used(&dir), old);
+        touch_last_used(&dir);
+        assert!(last_used(&dir) > old + Duration::from_secs(1_000_000));
+    }
+
+    /// `MACBOX_SHADER_CACHE_PRUNE=0` turns pruning off; unset or any other
+    /// value leaves it on.
+    #[test]
+    fn pruning_is_on_unless_turned_off() {
+        use std::ffi::OsStr;
+        assert!(prune_on(None));
+        assert!(prune_on(Some(OsStr::new("1"))));
+        assert!(!prune_on(Some(OsStr::new("0"))));
+    }
+
+    #[test]
+    fn translator_folder_names_are_sixteen_lowercase_hex_digits() {
+        let name = "0123456789abcdef";
+        assert!(is_translator_folder(name));
+        assert!(!is_translator_folder(&name.to_ascii_uppercase()));
+        assert!(!is_translator_folder(&name[1..]));
+        assert!(!is_translator_folder(&name.replace('f', "g")));
     }
 }

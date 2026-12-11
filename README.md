@@ -240,7 +240,8 @@ Most users should just run `./macbox.sh` (which auto-detects RAM and picks the b
 | `MACBOX_TEXTURE_BACK` | `0`, `1`, `spec` | `1` | GPU-to-CPU tiled texture copy-back (includes `256x256 R32_FLOAT` `SW_64KB_R_X` heightmaps). |
 | `MACBOX_DSTORAGE_WORKERS` | integer | `6` | Async DirectStorage I/O & decompression worker threads. |
 | `MACBOX_DSTORAGE_ORDER` / `MACBOX_DSTORAGE_OPTIONS` | `0`, `1` | `1` | Preserve DirectStorage enqueue order and queue submission options. |
-| `MACBOX_CACHE_DIR` | path | `~/Library/Caches/macbox-gdk/cache` | Translated shader cache root (stale hash folders auto-pruned on startup). |
+| `MACBOX_CACHE_DIR` | path | `~/Library/Caches/macbox-gdk/cache` | Translated shader cache root. On startup, the folders of other translator builds or option sets are pruned, except the 3 used most recently. |
+| `MACBOX_SHADER_CACHE_PRUNE` | `0`, `1` | `1` | `0` keeps the shader cache folders of every other translator build (no pruning on startup). |
 | `MACBOX_METAL_CACHE` | path | `~/Library/Caches/macbox-gdk/metal-cache` | Sharded `MTLBinaryArchive` pipeline cache directory. |
 | `MACBOX_DATA_DIR` / `MACBOX_GAME_DIR` / `MACBOX_CONFIG` | path | external | Override runtime save/data dir, game root, or config file (must be outside repo). |
 | `MACBOX_TITLE_HOOKS` | path or `0` | unset | External TOML runtime detour profile (verified by image BLAKE3 and entry prologues; supports `upscaler_pick_mode`, `upscaler_render_size`, `legacy_ui_offsets`, `ui_pool_series_s/x`, and per-field graphics presets). |
